@@ -358,3 +358,15 @@ describe('updateTowers', () => {
     expect(tower.cooldown).toBeLessThan(cooldownAfter);
   });
 });
+
+test('branch stat tiers use their advertised values after ordinary upgrades', () => {
+  const tower = createTower('basic', 3, 3);
+  tower.level = 2;
+  const original = getTowerStats(tower);
+  tower.branches = { damage: 2, speed: 2, range: 3 };
+  const upgraded = getTowerStats(tower);
+  expect(upgraded.damage).toBe(original.damage + 20);
+  expect(upgraded.fireRate).toBeCloseTo(original.fireRate * 1.4);
+  expect(upgraded.range).toBeCloseTo(original.range * 1.5);
+  expect(upgraded.seeInvisible).toBe(true);
+});

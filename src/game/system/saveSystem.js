@@ -309,7 +309,7 @@ export function loadSettings() {
 }
 
 // ── Game State ───────────────────────────────────────────────
-export function saveGameState(state) {
+export function saveGameState(state, session = null) {
   try {
     // Only save relevant game state (not functions/objects)
     const saveable = {
@@ -318,6 +318,7 @@ export function saveGameState(state) {
       wave: state.wave,
       score: state.score || 0,
       waveActive: !!state.waveActive,
+      session,
       selectedTower: state.selectedTower || 'basic',
       selectedWorld: state.selectedWorld || null,
       selectedLevel: state.selectedLevel ?? null,
@@ -328,6 +329,7 @@ export function saveGameState(state) {
         col: t.col,
         row: t.row,
         level: t.level,
+        branches: t.branches || {},
         x: t.x,
         y: t.y,
       })),
@@ -362,7 +364,7 @@ export function loadGameState() {
 }
 
 export function clearSavedGame() {
-  localStorage.removeItem(STORAGE_KEYS.GAME_STATE);
+  try { localStorage.removeItem(STORAGE_KEYS.GAME_STATE); } catch {}
 }
 
 // ── Stats ───────────────────────────────────────────────────

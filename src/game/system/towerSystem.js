@@ -109,10 +109,33 @@ function getTargetEnemy(tower, enemies, range) {
 /**
  * Returns the live stat block for a tower's current level.
  */
+export function canBuyTowerBranches(tower) {
+  const def = TOWER_DEFS[tower.type || tower.defId];
+  return Boolean(def?.branches && tower.level + 1 >= (def.branchUnlockLevel || 2));
+}
+
 export function getTowerStats(tower) {
   const type = tower.type || tower.defId;
   const def = TOWER_DEFS[type];
-  return def.levels[tower.level];
+  const base = def.levels[tower.level];
+  if (!tower.branches || !def.branches) return base;
+
+  const stats = { ...base };
+  for (const [branch, count] of Object.entries(tower.branches)) {
+    const tiers = def.branches[branch]?.tiers;
+    if (!tiers || !Number.isInteger(count) || count < 1) continue;
+    const effects = Object.assign({}, ...tiers.slice(0, count).map((tier) => tier.stats));
+    for (const [key, value] of Object.entries(effects)) {
+      if ((key === 'damage' && type === 'basic') || key === 'stunDuration') {
+        stats[key] = (stats[key] || 0) + value;
+      } else if (['damage', 'range', 'fireRate', 'splashRadius'].includes(key)) {
+        stats[key] = (stats[key] || 0) * value;
+      } else {
+        stats[key] = value;
+      }
+    }
+  }
+  return stats;
 }
 
 // ── Upgrade ──────────────────────────────────────────────────
@@ -146,7 +169,12 @@ export function getSellValue(tower, refundPct = 0.6) {
   const def = TOWER_DEFS[type];
   const baseCost = def.cost;
   const upgradePaid = def.upgradeCost.slice(0, tower.level).reduce((a, b) => a + b, 0);
-  return Math.floor((baseCost + upgradePaid) * (refundPct ?? SELL_REFUND_PCT));
+  let branchPaid = 0;
+  for (const [branch, count] of Object.entries(tower.branches || {})) {
+    const tiers = def.branches?.[branch]?.tiers || [];
+    branchPaid += tiers.slice(0, Math.max(0, count)).reduce((sum, tier) => sum + tier.cost, 0);
+  }
+  return Math.floor((baseCost + upgradePaid + branchPaid) * (refundPct ?? SELL_REFUND_PCT));
 }
 
 // ── Angle interpolation ───────────────────────────────────────

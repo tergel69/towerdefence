@@ -1,5 +1,6 @@
 import React from 'react';
 import { TOWER_DEFS } from '../constants';
+import { canBuyTowerBranches, getSellValue, getTowerStats } from '../system/towerSystem';
 
 /**
  * Slide-in panel that appears when a placed tower is clicked.
@@ -26,21 +27,17 @@ export default function TowerUpgradePanel({
   const def = TOWER_DEFS[towerType];
   if (!def) return null;
 
-  const stats = def.levels[tower.level];
+  const stats = getTowerStats(tower);
   const upgradeCost = tower.level < def.levels.length - 1 ? def.upgradeCost[tower.level] : null;
 
   // Calculate sell value: 60% refund of base + upgrades
-  const sellValue = (() => {
-    const upgradePaid =
-      tower.level > 0 ? def.upgradeCost.slice(0, tower.level).reduce((a, b) => a + b, 0) : 0;
-    return Math.floor((def.cost + upgradePaid) * 0.6);
-  })();
+  const sellValue = getSellValue(tower);
 
   const isMaxLevel = upgradeCost === null;
   const canAfford = upgradeCost !== null && money >= upgradeCost;
 
   // Next-level stats for diff preview
-  const nextStats = !isMaxLevel ? def.levels[tower.level + 1] : null;
+  const nextStats = !isMaxLevel ? getTowerStats({ ...tower, level: tower.level + 1 }) : null;
 
   // Stat diff helpers
   const diff = (key) => {
@@ -337,7 +334,7 @@ export default function TowerUpgradePanel({
         )}
 
         {/* Branching Upgrades Button */}
-        {def.branches && tower.level >= (def.branchUnlockLevel || 2) - 1 && (
+        {canBuyTowerBranches(tower) && (
           <button
             onClick={() => onShowBranches?.()}
             style={{

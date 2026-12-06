@@ -410,7 +410,7 @@ function moveEnemyAlongPath(enemy, dt) {
  * Marks it dead if hp drops to 0.
  * Handles shielded enemies, phase shift, armor, and status immunities.
  */
-export function damageEnemy(enemy, amount) {
+export function damageEnemy(enemy, amount, options = {}) {
   const originalAmount = amount;
 
   // ── Phase shift check - invulnerable when phased ─
@@ -419,7 +419,7 @@ export function damageEnemy(enemy, amount) {
   }
 
   // ── Check for shield ability (Juggernaut) ─
-  if (enemy.shieldMax && enemy.shieldMax > 0) {
+  if (!options.ignoreShield && !options.trueDamage && enemy.shieldMax > 0) {
     // Track last damage time for shield regen
     enemy.lastDamageTime = Date.now();
     enemy.shieldRegenTimer = enemy.shieldRegenDelay || 3;
@@ -438,7 +438,7 @@ export function damageEnemy(enemy, amount) {
   }
 
   // ── Check for shield ability (standard) ─
-  if (enemy.ability === 'shield' && enemy.shieldThreshold > 0) {
+  if (!options.ignoreShield && !options.trueDamage && enemy.ability === 'shield' && enemy.shieldThreshold > 0) {
     const hpPercent = enemy.hp / enemy.maxHp;
     if (hpPercent <= enemy.shieldThreshold) {
       amount *= 1 - enemy.damageReduction;
@@ -446,8 +446,9 @@ export function damageEnemy(enemy, amount) {
   }
 
   // ── Brute armor - reduces all incoming damage ─
-  if (enemy.armor && enemy.armor > 0) {
-    amount *= 1 - enemy.armor;
+  if (!options.trueDamage && enemy.armor > 0) {
+    const pierce = options.armorPierce === true ? 1 : Math.max(0, Math.min(1, (options.armorPierce || 0) / 100));
+    amount *= 1 - enemy.armor * (1 - pierce);
   }
 
   enemy.hp = Math.max(0, enemy.hp - amount);

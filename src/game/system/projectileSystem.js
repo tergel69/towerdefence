@@ -73,6 +73,17 @@ const _projectilePool = {
     p.slowDuration = 0;
     p.poisonDamage = 0;
     p.poisonDuration = 0;
+    p.stunDuration = 0;
+    p.aoeStun = false;
+    p.armorPierce = 0;
+    p.ignoreShield = false;
+    p.trueDamage = false;
+    p.oneShotWeak = false;
+    p.chainLightning = false;
+    p.pierce = 0;
+    p.isCrit = false;
+    p.critMultiplier = 0;
+    p.timeWarpSlow = false;
     p.tx = 0;
     p.ty = 0;
     p.active = false;
@@ -145,6 +156,11 @@ export function updateProjectiles(projectiles, enemies, dt, particles = null) {
       p.ty = target.y;
     }
 
+    if (!Number.isFinite(p.tx) || !Number.isFinite(p.ty)) {
+      projectiles.splice(i, 1);
+      _projectilePool.release(p);
+      continue;
+    }
     const dx = p.tx - p.x;
     const dy = p.ty - p.y;
     const dist = Math.hypot(dx, dy);
@@ -153,14 +169,23 @@ export function updateProjectiles(projectiles, enemies, dt, particles = null) {
     if (dist <= step + 4) {
       p.hit = true;
 
-      if (p.splash > 0) {
-        const inRadius = getEnemiesInRadius(enemies, p.tx, p.ty, p.splash);
-        for (const e of inRadius) {
-          damageDealt += applyProjectileEffects(e, p, particles);
+      const splashRadius = p.splashRadius || (typeof p.splash === 'number' ? p.splash : 0);
+      const victims = splashRadius > 0
+        ? getEnemiesInRadius(enemies, p.tx, p.ty, splashRadius)
+        : target && !target.dead && !target.reachedEnd ? [target] : [];
+      for (const victim of victims) damageDealt += applyProjectileEffects(victim, p, particles);
+
+      if (p.chainLightning || p.pierce > 1 || p.aoeStun) {
+        const nearby = getEnemiesInRadius(enemies, p.tx, p.ty, splashRadius + 70)
+          .filter((enemy) => !victims.includes(enemy))
+          .sort((a, b) => Math.hypot(a.x - p.tx, a.y - p.ty) - Math.hypot(b.x - p.tx, b.y - p.ty));
+        if (p.aoeStun) {
+          for (const enemy of nearby) stunEnemy(enemy, p.stunDuration);
         }
-      } else {
-        if (target && !target.dead) {
-          damageDealt += applyProjectileEffects(target, p, particles);
+        if (p.chainLightning || p.pierce > 1) {
+          for (const enemy of nearby.slice(0, p.pierce ? p.pierce - 1 : 1)) {
+            damageDealt += applyProjectileEffects(enemy, { ...p, damage: p.damage * 0.65 }, particles);
+          }
         }
       }
 
@@ -202,8 +227,8 @@ function applyProjectileEffects(enemy, projectile, particles = null) {
     finalDamage = Math.floor(projectile.damage * projectile.critMultiplier);
   }
 
-  // Apply damage
-  const damageDealt = damageEnemy(enemy, finalDamage);
+  const execute = projectile.oneShotWeak && !enemy.isBoss && enemy.hp / enemy.maxHp <= 0.2;
+  const damageDealt = execute ? damageEnemy(enemy, enemy.hp, { trueDamage: true }) : damageEnemy(enemy, finalDamage, projectile);
 
   // Emit damage number
   if (particles) {

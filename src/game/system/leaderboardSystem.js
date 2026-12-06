@@ -113,6 +113,14 @@ export function updateEndlessScore(playerName, wave, score) {
   });
 }
 
+export function updateEndlessRecordName(id, name) {
+  const leaderboards = loadLeaderboards();
+  const record = leaderboards[LEADERBOARD_TYPES.ENDLESS]?.find((entry) => entry.id === id);
+  if (!record) return;
+  record.playerName = name;
+  saveLeaderboards(leaderboards);
+}
+
 // Clear leaderboard
 export function clearLeaderboard(type) {
   const leaderboards = loadLeaderboards();

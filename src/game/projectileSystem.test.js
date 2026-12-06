@@ -167,10 +167,12 @@ describe('updateProjectiles', () => {
 
     const projectiles = [projectile];
     const enemies = [enemy1, enemy2];
+    const originalHealth = enemy2.hp;
 
     updateProjectiles(projectiles, enemies, 0.016);
 
     expect(projectiles).toHaveLength(0);
+    expect(enemy2.hp).toBeLessThan(originalHealth);
   });
 
   test('projectile applies slow effect', () => {

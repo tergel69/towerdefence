@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { arcadeWaves, getCampaignClearBonus, getCheckpointWave, getEndlessPressure, getThreatAdvice, getWaveRest } from './system/matchProfiles';
 
 import {
   TILE_SIZE,
@@ -24,10 +25,10 @@ import {
 
 import { useCanvas } from './hooks/useCanvas';
 import { renderFrame } from './rendering/canvasRenderer';
-import { createOffscreenLayers, rebuildPathLayer } from './rendering/offscreenLayers';
+import { createOffscreenLayers } from './rendering/offscreenLayers';
 import { getTextSizeMultiplier } from './utils/accessibility';
 
-import { createTower, getUpgradeCost, upgradeTower, getSellValue } from './system/towerSystem';
+import { canBuyTowerBranches, createTower, getUpgradeCost, getTowerStats, upgradeTower, getSellValue } from './system/towerSystem';
 
 import { createSpatialGrid, rebuildGrid, queryRadius } from './system/spatialGrid';
 
@@ -73,7 +74,7 @@ import {
   completeLevel,
   getMetaUpgradeBonuses,
 } from './system/saveSystem';
-import { updateEndlessScore } from './system/leaderboardSystem';
+import { updateEndlessRecordName, updateEndlessScore } from './system/leaderboardSystem';
 import {
   initAudio,
   resumeAudio,
@@ -146,7 +147,6 @@ import SettingsModal from './components/SettingsModal';
 import MainMenu from './components/MainMenu';
 import TutorialOverlay from './components/TutorialOverlay';
 import ResultsScreen from './components/ResultsScreen';
-import AnimatedNumber from './components/AnimatedNumber';
 import KillFeed from './components/KillFeed';
 
 interface HoverTile {
@@ -183,19 +183,18 @@ interface GameState {
   selectedTower: string;
   selectedWorld?: keyof typeof WORLDS | null;
   selectedLevel?: number | null;
-  gameMode?: 'campaign' | 'endless' | 'challenge';
+  gameMode?: GameMode;
   placedTiles: Set<string>;
   _hoverTile?: HoverTile;
 }
+
+type GameMode = 'campaign' | 'arcade' | 'endless' | 'challenge';
 
 const CANVAS_W = COLS * TILE_SIZE;
 const CANVAS_H = ROWS * TILE_SIZE;
 const GRID_W = COLS * TILE_SIZE;
 const GRID_H = ROWS * TILE_SIZE;
 const START_WAVE_BONUS_BASE = 30;
-const BOSS_WAVE_INTERVAL = 5;
-const AUTO_START_DELAY = 2.25;
-const WAVE_SKIP_BASE_COST = 40;
 
 const getLevelForWorld = (worldId: keyof typeof WORLDS | string, levelNum: number | null) => {
   if (!levelNum) return null;
@@ -204,10 +203,14 @@ const getLevelForWorld = (worldId: keyof typeof WORLDS | string, levelNum: numbe
 };
 
 const applyPathForMode = (
-  gameMode: 'campaign' | 'endless' | 'challenge',
+  gameMode: GameMode,
   worldId: string,
   levelNum: number | null
 ) => {
+  if (gameMode === 'arcade') {
+    setPathForGame(PATH_VARIATIONS.scurve);
+    return;
+  }
   if (gameMode !== 'campaign') {
     initRandomPathForGame();
     return;
@@ -256,14 +259,15 @@ const createInitialState = (): GameState => ({
 const buildWaveQueue = (
   waveNumber: number,
   worldId: string = 'forest',
-  gameMode: 'campaign' | 'endless' | 'challenge' = 'campaign',
+  gameMode: GameMode = 'campaign',
   levelNum: number | null = null,
   difficulty: string = 'normal'
 ): SpawnEntry[] => {
   const levelDef = gameMode === 'campaign' && levelNum ? getLevelForWorld(worldId, levelNum) : null;
-  const waveDef =
-    levelDef?.waves?.[waveNumber - 1] ||
-    (waveNumber <= WAVES.length ? WAVES[waveNumber - 1] : generateWave(waveNumber));
+  const pressure = gameMode === 'endless' ? getEndlessPressure(waveNumber) : null;
+  const standardWave = waveNumber <= WAVES.length ? WAVES[waveNumber - 1] : generateWave(waveNumber);
+  const groups = gameMode === 'arcade' ? arcadeWaves[waveNumber - 1] || [] : levelDef?.waves?.[waveNumber - 1] || standardWave;
+  const waveDef = pressure ? [pressure.group, ...groups] : groups;
 
   // Apply difficulty modifiers
   const difficultyMods = {
@@ -298,16 +302,16 @@ const buildWaveQueue = (
         hpScale:
           Math.max(0.1, stats.hp / Math.max(1, enemyDef.hp)) *
           (group.hpMultiplier || 1) *
-          diff.enemyHpMultiplier,
+          diff.enemyHpMultiplier * (levelDef?.hpMultiplier || 1),
         speedScale:
           Math.max(0.1, stats.speed / Math.max(1, enemyDef.speed)) *
           (group.speedMultiplier || 1) *
-          diff.enemySpeedMultiplier,
+          diff.enemySpeedMultiplier * (levelDef?.speedMultiplier || 1),
         rewardMultiplier: Math.max(
           0.1,
           (stats.reward / Math.max(1, enemyDef.reward)) *
             (group.rewardMultiplier || 1) *
-            diff.goldMultiplier
+            diff.goldMultiplier * (levelDef?.rewardMultiplier || 1)
         ),
         regenRate: group.regenRate || 0,
         isBoss,
@@ -317,12 +321,13 @@ const buildWaveQueue = (
     cumulativeDelay = spawnDelay;
   }
 
-  if (waveNumber % 5 === 0 && !queue.some((entry) => entry.type === 'boss')) {
+  if (gameMode !== 'arcade' && waveNumber % 5 === 0 && !queue.some((entry) => entry.isBoss)) {
     queue.push({
       type: 'boss',
       delay: cumulativeDelay + 1.25,
       hpScale: 1 + (waveNumber - 1) * 0.22,
       speedScale: 1 + (waveNumber - 1) * 0.02,
+      isBoss: true,
     });
   }
 
@@ -364,6 +369,8 @@ export default function TowerDefenseGame() {
   const [settings, setSettings] = useState(() => loadSettings());
   const [persistentStats, setPersistentStats] = useState(() => loadStats());
   const [isMobile, setIsMobile] = useState(false);
+  const keyboardTile = useRef({ col: 1, row: 1 });
+  const [pace, setPace] = useState(1);
   const [showPauseMenu, setShowPauseMenu] = useState(false);
 
   const stateRef = useRef<GameState>(createInitialState());
@@ -372,8 +379,8 @@ export default function TowerDefenseGame() {
   const sessionStartRef = useRef<number>(Date.now());
   const sessionStatsRef = useRef(createSessionStats());
   const waveDamageTakenRef = useRef<number>(0);
+  const endlessRecordId = useRef<string | null>(null);
   const nextWaveDelayRef = useRef<number>(0);
-  const autoSavedRef = useRef(false);
   const shakeStackRef = useRef<Array<any>>([]);
   const shakeOffsetRef = useRef({ offsetX: 0, offsetY: 0 });
   const slowMoRef = useRef<{ remaining: number; factor: number }>({ remaining: 0, factor: 1 });
@@ -407,7 +414,7 @@ export default function TowerDefenseGame() {
   const spatialGridRef = useRef(createSpatialGrid(GRID_W, GRID_H));
 
   // Offscreen canvas layers for performance (grid + path drawn once, blitted each frame)
-  const offscreenLayersRef = useRef(createOffscreenLayers());
+  const offscreenLayersRef = useRef<ReturnType<typeof createOffscreenLayers> | null>(null);
 
   // Commander abilities state
   const commanderRef = useRef(createCommanderState());
@@ -439,6 +446,7 @@ export default function TowerDefenseGame() {
     gameOver: false,
     victory: false,
     waveActive: false,
+    rest: 0,
   }));
   const [selectedTower, setSelectedTower] = useState('basic');
   const [showSettings, setShowSettings] = useState(false);
@@ -483,7 +491,7 @@ export default function TowerDefenseGame() {
   >('menu');
   const [showTutorial, setShowTutorial] = useState(false);
   const [sessionStats, setSessionStats] = useState(() => createSessionStats());
-  const [gameMode, setGameMode] = useState<'campaign' | 'endless' | 'challenge'>('campaign');
+  const [gameMode, setGameMode] = useState<GameMode>('campaign');
 
   // World and level selection state
   const [selectedWorld, setSelectedWorld] = useState<keyof typeof WORLDS | null>(null);
@@ -593,7 +601,7 @@ export default function TowerDefenseGame() {
 
   const syncUi = useCallback(() => {
     const s = stateRef.current;
-    setUi({
+    const next = {
       money: s.money,
       lives: s.lives,
       score: s.score,
@@ -602,7 +610,12 @@ export default function TowerDefenseGame() {
       gameOver: s.gameOver,
       victory: s.victory,
       waveActive: s.waveActive,
-    });
+      rest: Math.ceil(nextWaveDelayRef.current),
+    };
+    setUi((current) => current.money === next.money && current.lives === next.lives && current.score === next.score &&
+      current.wave === next.wave && current.paused === next.paused && current.gameOver === next.gameOver &&
+      current.victory === next.victory && current.waveActive === next.waveActive && current.rest === next.rest
+      ? current : next);
   }, []);
 
   const syncPersistentStats = useCallback((updater: (current: any) => any) => {
@@ -683,8 +696,9 @@ export default function TowerDefenseGame() {
   }, [gameMode]);
 
   const saveProgress = useCallback(() => {
-    saveGameState(stateRef.current);
-    autoSavedRef.current = true;
+    const state = stateRef.current;
+    if (state.waveActive || state.gameOver) return;
+    saveGameState(state, sessionStatsRef.current);
   }, []);
 
   const hydrateSavedGame = useCallback(
@@ -693,22 +707,31 @@ export default function TowerDefenseGame() {
       next.money = saved.money ?? STARTING_MONEY;
       next.lives = saved.lives ?? STARTING_HEALTH;
       next.score = saved.score ?? 0;
-      next.wave = saved.wave ?? 0;
-      next.waveActive = !!saved.waveActive;
+      next.wave = getCheckpointWave(saved.wave, !!saved.waveActive);
       next.selectedTower = saved.selectedTower || 'basic';
       next.selectedWorld = saved.selectedWorld || 'forest';
       next.selectedLevel = saved.selectedLevel ?? null;
-      next.gameMode = saved.gameMode || 'campaign';
+      next.gameMode = ['campaign', 'arcade', 'endless', 'challenge'].includes(saved.gameMode) ? saved.gameMode : 'campaign';
       next.placedTiles = new Set<string>(saved.placedTiles || []);
       next.towers = (saved.towers || []).map((tower: any) => {
         const placed = createTower(tower.defId || tower.type || 'basic', tower.col, tower.row);
         placed.id = tower.id;
         placed.level = tower.level || 0;
+        placed.branches = tower.branches || {};
         placed.x = tower.x ?? placed.x;
         placed.y = tower.y ?? placed.y;
         return placed;
       });
       stateRef.current = next;
+      nextWaveDelayRef.current = 0;
+      lastTimeRef.current = null;
+      const defaults = createSessionStats();
+      for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) {
+        const value = saved.session?.[key];
+        if (Number.isFinite(value) && value >= 0) defaults[key] = value;
+      }
+      sessionStatsRef.current = { ...defaults, wave: next.wave, score: next.score };
+      setSessionStats(sessionStatsRef.current);
       nextId = Math.max(0, ...next.towers.map((tower) => tower.id || 0)) + 1;
       if (Array.isArray(saved.pathWaypoints) && saved.pathWaypoints.length >= 2) {
         setPathForGame(saved.pathWaypoints);
@@ -719,12 +742,27 @@ export default function TowerDefenseGame() {
           next.selectedLevel ?? null
         );
       }
-      rebuildPathLayer(offscreenLayersRef.current);
+      offscreenLayersRef.current = createOffscreenLayers(next.selectedWorld || 'forest');
       setSelectedTower(next.selectedTower);
       setSelectedWorld(next.selectedWorld || null);
       setSelectedLevel(next.selectedLevel ?? null);
       setGameMode(next.gameMode || 'campaign');
       setSelectedTowerId(null);
+      setShowBranchingUpgrades(false);
+      setShowPauseMenu(false);
+      setCurrentEventWave(null);
+      setCurrentEventWaveState(null);
+      midWaveEventsRef.current = [];
+      setMidWaveEventBanner(null);
+      weatherRef.current = createWeatherState(next.selectedWorld || 'forest');
+      shakeStackRef.current = [];
+      shakeOffsetRef.current = { offsetX: 0, offsetY: 0 };
+      slowMoRef.current = { remaining: 0, factor: 1 };
+      comboRef.current = createComboTracker();
+      commanderRef.current = createCommanderState();
+      terrainRef.current = createTerrainState();
+      skillTreeRef.current = createSkillTreeState();
+      supportBuffRef.current = createSupportBuffState();
       syncUi();
       saveProgress();
     },
@@ -733,15 +771,17 @@ export default function TowerDefenseGame() {
 
   const startWave = useCallback(() => {
     const s = stateRef.current;
-    if (s.waveActive || s.gameOver) return;
+    if (s.waveActive || s.gameOver || s.paused) return;
     const activeWorld = s.selectedWorld || selectedWorld || 'forest';
     const activeLevel = s.selectedLevel ?? selectedLevel ?? null;
+    if (gameMode === 'arcade' && s.wave >= arcadeWaves.length) return;
 
     // Initialize challenge tracking on first wave
     if (gameMode === 'challenge' && s.wave === 0) {
       initChallengeTracking();
     }
 
+    saveProgress();
     s.wave += 1;
     s.waveActive = true;
 
@@ -751,7 +791,7 @@ export default function TowerDefenseGame() {
     // Determine if this is an event wave
     const eventWave = determineEventWave(s.wave, {
       eventChance: gameMode === 'endless' ? 1.2 : 1.0,
-      disableEvents: gameMode === 'challenge', // No events in challenge mode
+      disableEvents: gameMode === 'challenge' || gameMode === 'arcade',
     });
 
     if (eventWave) {
@@ -765,7 +805,7 @@ export default function TowerDefenseGame() {
     }
 
     // Check for mid-wave event
-    const midWaveEvent: any = checkMidWaveEvent(s.wave, 1.0);
+    const midWaveEvent = gameMode === 'arcade' || gameMode === 'challenge' ? null : checkMidWaveEvent(s.wave, 1.0);
     if (midWaveEvent) {
       const activeEvent = createActiveEvent(midWaveEvent);
       midWaveEventsRef.current.push(activeEvent);
@@ -789,7 +829,7 @@ export default function TowerDefenseGame() {
     waveDamageTakenRef.current = 0;
     nextWaveDelayRef.current = 0;
     playSfx('wave_start', { volume: 0.8 });
-    if (s.wave % BOSS_WAVE_INTERVAL === 0) {
+    if (waveSpawnQueue.some((entry) => entry.isBoss)) {
       playSfx('boss_appear', { volume: 0.65 });
       setMusicIntensity('intense');
     } else {
@@ -802,7 +842,6 @@ export default function TowerDefenseGame() {
       }
     }
     syncUi();
-    saveProgress();
   }, [
     gameMode,
     initChallengeTracking,
@@ -1088,12 +1127,10 @@ export default function TowerDefenseGame() {
         }));
         checkAndUnlockAchievements(updatedStats, s.money);
 
-        // Submit score to endless leaderboard
-        const displayName = playerName || 'Player';
-        try {
-          localStorage.setItem('towerDefense_playerName', displayName);
-        } catch {}
-        updateEndlessScore(displayName, s.wave, s.score);
+        if (gameMode === 'endless') {
+          const { entry } = updateEndlessScore(playerName || 'Player', getCheckpointWave(s.wave, s.waveActive), s.score);
+          endlessRecordId.current = entry.id;
+        }
 
         // Daily challenge: Validate on defeat
         if (gameMode === 'challenge') {
@@ -1101,10 +1138,13 @@ export default function TowerDefenseGame() {
         }
       }
 
-      if (s.waveActive && s.waveSpawnQueue.length === 0 && s.enemies.length === 0) {
+      if (!s.gameOver && s.waveActive && s.waveSpawnQueue.length === 0 && s.enemies.length === 0) {
         s.waveActive = false;
         setMidWaveEventBanner(null); // Clear mid-wave event banner between waves
-        const baseBonus = START_WAVE_BONUS_BASE + s.wave * 12;
+        const perfectWave = waveDamageTakenRef.current === 0;
+        const cleanBonus = gameMode === 'campaign' ? getCampaignClearBonus(s.wave, perfectWave) : 0;
+        const pressureBonus = gameMode === 'endless' ? getEndlessPressure(s.wave)?.reward || 0 : 0;
+        const baseBonus = START_WAVE_BONUS_BASE + s.wave * 12 + cleanBonus + pressureBonus;
 
         // Apply meta-upgrade wave bonus
         const metaBonuses = getMetaUpgradeBonuses();
@@ -1113,7 +1153,6 @@ export default function TowerDefenseGame() {
 
         s.money += bonus;
         s.score += bonus;
-        const perfectWave = waveDamageTakenRef.current === 0;
         const activeWorld = s.selectedWorld || selectedWorld || 'forest';
         const activeLevel = s.selectedLevel ?? selectedLevel ?? null;
         const activeLevelDef =
@@ -1121,8 +1160,8 @@ export default function TowerDefenseGame() {
             ? getLevelForWorld(activeWorld, activeLevel)
             : null;
         const completedCampaignLevel = !!activeLevelDef && s.wave >= activeLevelDef.waves.length;
-        nextWaveDelayRef.current =
-          settings.autoStartWaves || gameMode === 'endless' ? AUTO_START_DELAY : 0;
+        const completedArcade = gameMode === 'arcade' && s.wave >= arcadeWaves.length;
+        nextWaveDelayRef.current = getWaveRest(gameMode, settings.autoStartWaves);
 
         commitSessionStats({
           wave: s.wave,
@@ -1190,14 +1229,14 @@ export default function TowerDefenseGame() {
 
         saveProgress();
 
-        if (completedCampaignLevel) {
+        if (completedCampaignLevel || completedArcade) {
           s.victory = true;
           s.gameOver = true;
           setGameState('gameover');
           setShowPauseMenu(false);
           stopMusic();
           clearSavedGame();
-          if (activeWorld && activeLevel) {
+          if (completedCampaignLevel && activeWorld && activeLevel) {
             const totalEnemies =
               activeLevelDef?.waves?.reduce(
                 (sum: number, wave: any[]) =>
@@ -1225,13 +1264,6 @@ export default function TowerDefenseGame() {
               (current.gameTimeSeconds || 0) + Math.floor(sessionStatsRef.current.timeSeconds),
             maxGold: Math.max(current.maxGold || 0, s.money),
           }));
-
-          // Submit score to endless leaderboard on victory
-          const displayName = playerName || 'Player';
-          try {
-            localStorage.setItem('towerDefense_playerName', displayName);
-          } catch {}
-          updateEndlessScore(displayName, s.wave, s.score);
 
           // Daily challenge: Validate on victory
           if (gameMode === 'challenge') {
@@ -1261,7 +1293,7 @@ export default function TowerDefenseGame() {
 
       if (
         !s.waveActive &&
-        (settings.autoStartWaves || gameMode === 'endless') &&
+        !s.gameOver &&
         nextWaveDelayRef.current > 0
       ) {
         nextWaveDelayRef.current -= dt;
@@ -1422,9 +1454,9 @@ export default function TowerDefenseGame() {
       const dt = Math.min((timestamp - lastTimeRef.current) / 1000, 0.05);
       lastTimeRef.current = timestamp;
 
-      update(dt);
+      const steps = gameMode === 'challenge' ? 1 : pace;
+      for (let step = 0; step < steps; step++) update(dt);
       render();
-      syncUi();
 
       animationFrameId = requestAnimationFrame(loop);
       rafRef.current = animationFrameId;
@@ -1440,7 +1472,7 @@ export default function TowerDefenseGame() {
       }
       lastTimeRef.current = null;
     };
-  }, [gameState, canvasReady, render, syncUi, update]); // 🔧 All dependencies included
+  }, [gameState, canvasReady, gameMode, pace, render, update]);
 
   const togglePause = useCallback(() => {
     const s = stateRef.current;
@@ -1457,6 +1489,7 @@ export default function TowerDefenseGame() {
 
   const restartGame = useCallback(() => {
     nextId = 1;
+    endlessRecordId.current = null;
 
     resetDefaultPathForGame();
 
@@ -1487,6 +1520,7 @@ export default function TowerDefenseGame() {
     setShowPauseMenu(false);
     setSelectedTower('basic');
     setSelectedTowerId(null);
+    setShowBranchingUpgrades(false);
     clearSavedGame();
     shakeStackRef.current = [];
     shakeOffsetRef.current = { offsetX: 0, offsetY: 0 };
@@ -1500,8 +1534,9 @@ export default function TowerDefenseGame() {
     terrainRef.current = createTerrainState();
     skillTreeRef.current = createSkillTreeState();
     supportBuffRef.current = createSupportBuffState();
-    offscreenLayersRef.current = createOffscreenLayers();
     spatialGridRef.current = createSpatialGrid(GRID_W, GRID_H);
+    setCurrentEventWave(null);
+    setCurrentEventWaveState(null);
     syncUi();
   }, [difficulty, syncUi]);
 
@@ -1583,7 +1618,7 @@ export default function TowerDefenseGame() {
       const towerDef =
         TOWER_DEFS[tower.type as keyof typeof TOWER_DEFS] ||
         TOWER_DEFS[tower.defId as keyof typeof TOWER_DEFS];
-      if (!towerDef || !(towerDef as any).branches) return;
+      if (!towerDef || !canBuyTowerBranches(tower)) return;
 
       const branch = (towerDef as any).branches[branchKey];
       if (!branch || !branch.tiers || !branch.tiers[tierIndex]) return;
@@ -1617,37 +1652,6 @@ export default function TowerDefenseGame() {
       s.money -= tier.cost;
       tower.branches[branchKey] = tierIndex + 1;
 
-      // Apply the stat bonuses from this tier
-      if (tier.stats) {
-        Object.entries(tier.stats).forEach(([stat, value]) => {
-          if (
-            stat === 'seeInvisible' ||
-            stat === 'critChance' ||
-            stat === 'critDamage' ||
-            stat === 'chainLightning' ||
-            stat === 'armorPierce' ||
-            stat === 'aura' ||
-            stat === 'auraBonus'
-          ) {
-            // Boolean or special stats
-            (tower as any)[stat] = value;
-          } else if (typeof value === 'number' && value > 1) {
-            // Multiplier (e.g., range: 1.2 means +20%)
-            const currentStat = (tower as any)[stat] || tower[stat as keyof typeof tower] || 0;
-            if (typeof currentStat === 'number') {
-              (tower as any)[stat] = currentStat * value;
-            }
-          } else if (typeof value === 'number') {
-            // Flat addition
-            const currentStat = (tower as any)[stat] || tower[stat as keyof typeof tower] || 0;
-            if (typeof currentStat === 'number') {
-              (tower as any)[stat] = currentStat + value;
-            }
-          }
-        });
-      }
-
-      // Track challenge gold spent
       if (gameMode === 'challenge') {
         challengeGoldSpentRef.current += tier.cost;
       }
@@ -1674,20 +1678,29 @@ export default function TowerDefenseGame() {
     [canvasRef]
   );
 
-  const handleCanvasClick = useCallback(
-    (event: React.MouseEvent<HTMLCanvasElement>) => {
+  const allowedTowers = useMemo(() => {
+    if (gameMode === 'arcade') return ['basic', 'splash', 'ice', 'sniper', 'poison', 'archer'];
+    const mission = gameMode === 'campaign' && selectedWorld && selectedLevel
+      ? getLevelForWorld(selectedWorld, selectedLevel) : null;
+    return mission?.availableTowers || [...new Set(getUnlockedCategories(progression)
+      .filter((category) => category.unlocked)
+      .flatMap((category) => category.towers))];
+  }, [gameMode, progression, selectedLevel, selectedWorld]);
+
+  useEffect(() => {
+    if (!allowedTowers.includes(selectedTower)) setSelectedTower(allowedTowers[0] || 'basic');
+  }, [allowedTowers, selectedTower]);
+
+  const interactWithTile = useCallback(
+    (col: number, row: number) => {
       const s = stateRef.current;
       if (s.paused || s.gameOver) return;
-      const point = getCanvasPoint(event.clientX, event.clientY);
-      if (!point) return;
-      const { px, py } = point;
-      const col = Math.floor(px / TILE_SIZE);
-      const row = Math.floor(py / TILE_SIZE);
       const key = `${col},${row}`;
 
       // Check if clicking on existing tower
       const clickedTower = s.towers.find((tower) => tower.col === col && tower.row === row);
       if (clickedTower) {
+        setShowBranchingUpgrades(false);
         setSelectedTowerId(clickedTower.id);
         return;
       }
@@ -1699,7 +1712,7 @@ export default function TowerDefenseGame() {
       }
 
       const def = TOWER_DEFS[selectedTowerRef.current as keyof typeof TOWER_DEFS];
-      if (!def) {
+      if (!def || !allowedTowers.includes(selectedTowerRef.current)) {
         return;
       }
 
@@ -1713,6 +1726,7 @@ export default function TowerDefenseGame() {
       }
 
       const tower = createTower(selectedTowerRef.current, col, row);
+      tower.id = uid();
       s.towers.push(tower);
       s.placedTiles.add(key);
       s.money -= discountedCost;
@@ -1742,16 +1756,16 @@ export default function TowerDefenseGame() {
       saveProgress();
       syncUi();
     },
-    [commitSessionStats, getCanvasPoint, gameMode, saveProgress, syncPersistentStats, syncUi]
+    [allowedTowers, commitSessionStats, gameMode, saveProgress, syncPersistentStats, syncUi]
   );
 
-  const handleCanvasMouseMove = useCallback(
-    (event: React.MouseEvent<HTMLCanvasElement>) => {
-      const point = getCanvasPoint(event.clientX, event.clientY);
-      if (!point) return;
-      const { px, py } = point;
-      const c = Math.floor(px / TILE_SIZE);
-      const r = Math.floor(py / TILE_SIZE);
+  const handleCanvasClick = (event: React.MouseEvent<HTMLCanvasElement>) => {
+    const point = getCanvasPoint(event.clientX, event.clientY);
+    if (point) interactWithTile(Math.floor(point.px / TILE_SIZE), Math.floor(point.py / TILE_SIZE));
+  };
+
+  const setTileHover = useCallback(
+    (c: number, r: number) => {
       const key = `${c},${r}`;
 
       const towerDef = TOWER_DEFS[selectedTowerRef.current as keyof typeof TOWER_DEFS];
@@ -1772,136 +1786,48 @@ export default function TowerDefenseGame() {
 
       stateRef.current._hoverTile = { c, r, valid };
     },
-    [getCanvasPoint, selectedTowerRef]
+    []
   );
+
+  const handleCanvasMouseMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
+    const point = getCanvasPoint(event.clientX, event.clientY);
+    if (point) setTileHover(Math.floor(point.px / TILE_SIZE), Math.floor(point.py / TILE_SIZE));
+  };
 
   const handleMouseLeave = useCallback(() => {
     stateRef.current._hoverTile = undefined;
   }, []);
 
-  const handleTouchStart = useCallback(
-    (event: React.TouchEvent<HTMLCanvasElement>) => {
-      const touch = event.touches[0];
-      if (!touch) return;
-      handleCanvasClick({
-        ...event,
-        clientX: touch.clientX,
-        clientY: touch.clientY,
-        preventDefault: () => event.preventDefault(),
-      } as any);
-    },
-    [handleCanvasClick]
-  );
+  const handleCanvasKey = (event: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const move: Record<string, [number, number]> = {
+      ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+    };
+    const delta = move[event.key];
+    const tile = keyboardTile.current;
+    if (delta) {
+      event.preventDefault();
+      tile.col = Math.max(0, Math.min(COLS - 1, tile.col + delta[0]));
+      tile.row = Math.max(0, Math.min(ROWS - 1, tile.row + delta[1]));
+      setTileHover(tile.col, tile.row);
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      interactWithTile(tile.col, tile.row);
+      setTileHover(tile.col, tile.row);
+    }
+  };
 
-  const handleTouchMove = useCallback(
-    (event: React.TouchEvent<HTMLCanvasElement>) => {
-      const touch = event.touches[0];
-      if (!touch) return;
-      handleCanvasMouseMove({
-        ...event,
-        clientX: touch.clientX,
-        clientY: touch.clientY,
-        preventDefault: () => event.preventDefault(),
-      } as any);
-    },
-    [handleCanvasMouseMove]
-  );
-
-  // Group tower buttons by category
-  const towerButtons = useMemo(() => {
-    const categories = getUnlockedCategories(progression);
-    const buttons: React.ReactNode[] = [];
-
-    categories.forEach((category) => {
-      // Add category header
-      buttons.push(
-        <div
-          key={`category-${category.id}`}
-          style={{
-            padding: '8px 12px',
-            background: 'rgba(0,0,0,0.3)',
-            borderRadius: 8,
-            marginTop: 12,
-            marginBottom: 4,
-          }}
-        >
-          <div style={{ fontWeight: 700, fontSize: 13, color: '#fbbf24' }}>{category.name}</div>
-          <div style={{ fontSize: 10, color: 'rgba(255,255,255,0.5)', marginTop: 2 }}>
-            {category.description}
-          </div>
-        </div>
-      );
-
-      // Add tower buttons for this category
-      category.towers.forEach((towerId) => {
-        const def = (TOWER_DEFS as Record<string, any>)[towerId];
-        if (!def) return;
-
-        buttons.push(
-          <button
-            key={def.id}
-            onClick={() => setSelectedTower(def.id)}
-            onMouseEnter={(e) => {
-              setHoveredTowerId(def.id);
-              if (selectedTower !== def.id) {
-                e.currentTarget.style.background = 'rgba(255,255,255,0.1)';
-                e.currentTarget.style.transform = 'scale(1.02)';
-                e.currentTarget.style.boxShadow = `0 4px 16px ${def.color}30`;
-              }
-            }}
-            onMouseLeave={(e) => {
-              setHoveredTowerId(null);
-              if (selectedTower !== def.id) {
-                e.currentTarget.style.background = 'rgba(255,255,255,0.05)';
-                e.currentTarget.style.transform = 'scale(1)';
-                e.currentTarget.style.boxShadow = 'none';
-              }
-            }}
-            onMouseDown={(e) => {
-              e.currentTarget.style.transform = 'scale(0.96)';
-            }}
-            onMouseUp={(e) => {
-              // Check if mouse is still over the button
-              const rect = e.currentTarget.getBoundingClientRect();
-              const x = e.clientX;
-              const y = e.clientY;
-              const isOver = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-
-              if (isOver) {
-                e.currentTarget.style.transform = 'scale(1.02)';
-              } else {
-                e.currentTarget.style.transform = 'scale(1)';
-              }
-            }}
-            style={{
-              background:
-                selectedTower === def.id
-                  ? `linear-gradient(135deg, ${def.accentColor}, ${def.color})`
-                  : 'rgba(255,255,255,0.05)',
-              border: `1px solid ${selectedTower === def.id ? def.color : 'rgba(255,255,255,0.12)'}`,
-              borderRadius: 10,
-              color: '#fff',
-              padding: '10px 12px',
-              cursor: 'pointer',
-              textAlign: 'left',
-              fontFamily: 'monospace',
-              transition: 'all 150ms cubic-bezier(0.4, 0, 0.2, 1)',
-              transform: 'scale(1)',
-              boxShadow: 'none',
-            }}
-          >
-            <div style={{ fontWeight: 700 }}>{def.label}</div>
-            <div style={{ color: '#fbbf24', fontSize: 12 }}>Cost: {def.cost}g</div>
-            <div style={{ color: 'rgba(255,255,255,0.55)', fontSize: 11, marginTop: 3 }}>
-              {def.description}
-            </div>
-          </button>
-        );
-      });
-    });
-
-    return buttons;
-  }, [selectedTower, progression]);
+  const towerButtons = allowedTowers.map((id: keyof typeof TOWER_DEFS) => {
+    const def = TOWER_DEFS[id];
+    const cost = Math.floor(def.cost * (1 - getMetaUpgradeBonuses().towerDiscount / 100));
+    return (
+      <button key={id} type="button" aria-pressed={selectedTower === id}
+        onClick={() => setSelectedTower(id)}
+        onMouseEnter={() => setHoveredTowerId(id)} onMouseLeave={() => setHoveredTowerId(null)}>
+        <span><strong>{def.label}</strong><small>{def.description}</small></span>
+        <span className="td-gold">{cost}g</span>
+      </button>
+    );
+  });
 
   const selectedTowerModel =
     selectedTowerId === null
@@ -1922,79 +1848,55 @@ export default function TowerDefenseGame() {
   const currentSessionStats = { ...sessionStats, timeSeconds: sessionStatsRef.current.timeSeconds };
 
   // Game flow handlers
-  const handleStartNewGame = useCallback(() => {
-    initAudio();
-    resumeAudio();
-    startMusic('action');
-    restartGame(); // Reset state first
-    setGameMode('campaign');
-    setSelectedWorld('forest');
-    setSelectedLevel(1);
-    stateRef.current.selectedWorld = 'forest';
-    stateRef.current.selectedLevel = 1;
-    stateRef.current.gameMode = 'campaign';
-    applyPathForMode('campaign', 'forest', 1);
-    rebuildPathLayer(offscreenLayersRef.current);
-    setGameState('playing');
-    setShowTutorial(!settings.tutorialCompleted);
-  }, [restartGame, settings.tutorialCompleted]);
+  const configureRun = useCallback((mode: GameMode, world: keyof typeof WORLDS, level: number | null) => {
+    const state = stateRef.current;
+    state.gameMode = mode;
+    state.selectedWorld = world;
+    state.selectedLevel = level;
+    if (mode === 'arcade') {
+      state.money += 110;
+      state.lives = Math.max(1, state.lives - 8);
+    }
+    setGameMode(mode);
+    setSelectedWorld(world);
+    setSelectedLevel(level);
+    setPace(mode === 'arcade' ? 2 : 1);
+    applyPathForMode(mode, world, level);
+    offscreenLayersRef.current = createOffscreenLayers(world);
+    weatherRef.current = createWeatherState(world);
+    syncUi();
+    saveProgress();
+  }, [saveProgress, syncUi]);
 
-  const handleStartEndless = useCallback(() => {
+  const beginRun = useCallback((mode: GameMode, world: keyof typeof WORLDS, level: number | null) => {
     initAudio();
     resumeAudio();
     startMusic('action');
     restartGame();
-    setGameMode('endless');
-    setSelectedWorld('forest');
-    setSelectedLevel(null);
-    stateRef.current.selectedWorld = 'forest';
-    stateRef.current.selectedLevel = null;
-    stateRef.current.gameMode = 'endless';
-    applyPathForMode('endless', 'forest', null);
-    rebuildPathLayer(offscreenLayersRef.current);
+    configureRun(mode, world, level);
     setGameState('playing');
-    setShowTutorial(false);
-  }, [restartGame]);
+    setShowTutorial(mode === 'campaign' && !settings.tutorialCompleted);
+  }, [configureRun, restartGame, settings.tutorialCompleted]);
 
-  const handleStartChallenge = useCallback(() => {
-    initAudio();
-    resumeAudio();
-    startMusic('action');
-    restartGame();
-    setGameMode('challenge');
-    setSelectedWorld('forest');
-    setSelectedLevel(null);
-    stateRef.current.selectedWorld = 'forest';
-    stateRef.current.selectedLevel = null;
-    stateRef.current.gameMode = 'challenge';
-    applyPathForMode('challenge', 'forest', null);
-    rebuildPathLayer(offscreenLayersRef.current);
-    setGameState('playing');
-    setShowTutorial(false);
-  }, [restartGame]);
+  const handleStartNewGame = () => beginRun('campaign', 'forest', 1);
+  const handleStartArcade = () => beginRun('arcade', 'forest', null);
+  const handleStartEndless = () => beginRun('endless', 'forest', null);
+  const handleStartChallenge = () => beginRun('challenge', 'forest', null);
 
   const handleContinue = useCallback(() => {
+    const savedGame = loadGameState();
+    if (!savedGame) {
+      beginRun('campaign', 'forest', 1);
+      return;
+    }
     initAudio();
     resumeAudio();
     startMusic('action');
-    const savedGame = loadGameState();
-    if (savedGame) {
-      hydrateSavedGame(savedGame);
-      setGameState('playing');
-      setShowTutorial(false);
-    } else {
-      restartGame();
-      setGameState('playing');
-      setGameMode('campaign');
-      setSelectedWorld('forest');
-      setSelectedLevel(1);
-      stateRef.current.selectedWorld = 'forest';
-      stateRef.current.selectedLevel = 1;
-      stateRef.current.gameMode = 'campaign';
-      applyPathForMode('campaign', 'forest', 1);
-      rebuildPathLayer(offscreenLayersRef.current);
-    }
-  }, [hydrateSavedGame, restartGame]);
+    hydrateSavedGame(savedGame);
+    setPace(savedGame.gameMode === 'arcade' ? 2 : 1);
+    setGameState('playing');
+    setShowTutorial(false);
+  }, [beginRun, hydrateSavedGame]);
 
   // World and Level Selection Handlers
   const handleEnterWorldSelect = useCallback(() => {
@@ -2013,48 +1915,18 @@ export default function TowerDefenseGame() {
   }, []);
 
   const handleSelectLevel = useCallback(
-    (levelNum: number) => {
-      if (selectedWorld && isLevelUnlocked(selectedWorld, levelNum)) {
-        setSelectedLevel(levelNum);
-        // Start the game with the selected level
-        restartGame();
-        setGameMode('campaign');
-        stateRef.current.selectedWorld = selectedWorld;
-        stateRef.current.selectedLevel = levelNum;
-        stateRef.current.gameMode = 'campaign';
-        applyPathForMode('campaign', selectedWorld, levelNum);
-        rebuildPathLayer(offscreenLayersRef.current);
-        setGameState('playing');
-        startMusic('action');
+    (level: number) => {
+      if (selectedWorld && isLevelUnlocked(selectedWorld, level)) {
+        beginRun('campaign', selectedWorld, level);
       }
     },
-    [restartGame, selectedWorld]
+    [beginRun, selectedWorld]
   );
 
   const handleBackToWorlds = useCallback(() => {
     setSelectedWorld(null);
     setGameState('worldSelect');
   }, []);
-
-  const handleSkipWave = useCallback(() => {
-    const s = stateRef.current;
-    if (s.waveActive || s.gameOver) return;
-
-    const skipCost = WAVE_SKIP_BASE_COST + s.wave * 15;
-    if (s.money < skipCost) {
-      return;
-    }
-
-    s.money -= skipCost;
-    syncPersistentStats((current) => ({
-      ...current,
-      wavesSkipped: (current.wavesSkipped || 0) + 1,
-      maxGold: Math.max(current.maxGold || 0, s.money),
-    }));
-    startWave();
-    saveProgress();
-    syncUi();
-  }, [saveProgress, startWave, syncPersistentStats, syncUi]);
 
   const handleTutorialComplete = useCallback(() => {
     setShowTutorial(false);
@@ -2066,18 +1938,9 @@ export default function TowerDefenseGame() {
   ) : null;
 
   const handlePlayAgain = useCallback(() => {
-    restartGame();
-    initAudio();
-    resumeAudio();
-    startMusic('action');
-    applyPathForMode(
-      stateRef.current.gameMode || gameMode,
-      stateRef.current.selectedWorld || selectedWorld || 'forest',
-      stateRef.current.selectedLevel ?? selectedLevel ?? null
-    );
-    rebuildPathLayer(offscreenLayersRef.current);
-    setGameState('playing');
-  }, [gameMode, restartGame, selectedLevel, selectedWorld]);
+    const current = stateRef.current;
+    beginRun(current.gameMode || 'campaign', current.selectedWorld || 'forest', current.selectedLevel ?? null);
+  }, [beginRun]);
 
   const handleBackToMenu = useCallback(() => {
     if (gameState === 'playing' && !stateRef.current.gameOver) {
@@ -2131,6 +1994,7 @@ export default function TowerDefenseGame() {
         <MainMenu
           hasSaveGame={!!savedGame}
           onStartNewGame={handleStartNewGame}
+          onStartArcade={handleStartArcade}
           onStartEndless={handleStartEndless}
           onContinue={handleContinue}
           onOpenSettings={() => setShowSettings(true)}
@@ -2353,9 +2217,11 @@ export default function TowerDefenseGame() {
           }}
         >
           {levelsData.map((level: any) => (
-            <div
+            <button
+              type="button"
               key={level.level}
-              onClick={() => level.unlocked && handleSelectLevel(level.level)}
+              disabled={!level.unlocked}
+              onClick={() => handleSelectLevel(level.level)}
               style={{
                 padding: 16,
                 borderRadius: 12,
@@ -2380,6 +2246,7 @@ export default function TowerDefenseGame() {
               >
                 {level.level}
               </div>
+              <div className="td-map-name">{selectedWorld && getLevelForWorld(selectedWorld, level.level)?.name}</div>
 
               {/* Stars */}
               <div style={{ fontSize: 14, marginBottom: 4 }}>
@@ -2395,7 +2262,7 @@ export default function TowerDefenseGame() {
               >
                 {level.completed ? '✓ Complete' : level.unlocked ? 'Ready' : 'Locked'}
               </div>
-            </div>
+            </button>
           ))}
         </div>
 
@@ -2451,6 +2318,7 @@ export default function TowerDefenseGame() {
           playerName={playerName}
           onPlayerNameChange={(name: string) => {
             setPlayerName(name);
+            if (endlessRecordId.current) updateEndlessRecordName(endlessRecordId.current, name);
             try {
               localStorage.setItem('towerDefense_playerName', name);
             } catch {}
@@ -2472,105 +2340,44 @@ export default function TowerDefenseGame() {
     );
   }
 
-  // 🔧 MAIN GAME RENDER - Canvas now properly displays
+  // Gameplay workspace
   const textScale = getTextSizeMultiplier(settings.textSize || 'medium');
+  const levelDef = selectedWorld && selectedLevel ? getLevelForWorld(selectedWorld, selectedLevel) : null;
+  const modeTitle = {
+    campaign: levelDef?.name || 'Campaign',
+    arcade: 'Blitz',
+    endless: 'Endless',
+    challenge: 'Daily Challenge',
+  }[gameMode];
+  const waveLimit = gameMode === 'arcade' ? arcadeWaves.length : gameMode === 'campaign' ? levelDef?.waves?.length : null;
+  const nextWave = ui.wave + 1;
+  const pressure = gameMode === 'endless' ? getEndlessPressure(nextWave) : null;
 
   return (
-    <div
-      style={{
-        minHeight: '100vh',
-        background:
-          'radial-gradient(circle at top, rgba(59,130,246,0.18), transparent 32%), linear-gradient(180deg, #08111f 0%, #0b1020 45%, #06070c 100%)',
-        color: '#e5e7eb',
-        fontFamily: 'Courier New, monospace',
-        padding: 16,
-        boxSizing: 'border-box',
-        fontSize: `${textScale * 100}%`,
-      }}
-    >
-      {/* Header */}
-      <div style={{ textAlign: 'center', marginBottom: 14 }}>
-        <div
-          style={{
-            textTransform: 'uppercase',
-            letterSpacing: '0.2em',
-            fontSize: 12,
-            color: 'rgba(255,255,255,0.45)',
-            marginBottom: 8,
-          }}
-        >
-          Indie Release Build
+    <div className="td-field" style={{ fontSize: `${textScale * 100}%` }}>
+      <header className="td-field-heading">
+        <div><span className="td-game-name">Tower Defense</span><h1>{modeTitle}</h1></div>
+        <button type="button" onClick={() => setShowSettings(true)}>Settings</button>
+      </header>
+      <div className="td-command-bar">
+        <div className="td-wave-controls">
+          <button type="button" className="td-primary" onClick={startWave} disabled={ui.paused || ui.waveActive}>
+            {ui.waveActive ? `Wave ${ui.wave} active` : `Send wave ${nextWave}`}
+          </button>
+          <button type="button" onClick={togglePause}>{ui.paused ? 'Resume' : 'Pause'}</button>
+          {gameMode !== 'challenge' && <label>Speed
+            <select aria-label="Simulation speed" value={pace} onChange={(event) => setPace(Number(event.target.value))}>
+              <option value={1}>1×</option><option value={2}>2×</option>
+            </select>
+          </label>}
+          {ui.rest > 0 && <span className="td-countdown">Auto in {ui.rest}s</span>}
         </div>
-        <h1
-          style={{
-            margin: 0,
-            fontSize: 'clamp(22px, 4vw, 36px)',
-            letterSpacing: '0.14em',
-            textTransform: 'uppercase',
-            background: 'linear-gradient(90deg, #60a5fa, #fbbf24, #f87171)',
-            WebkitBackgroundClip: 'text',
-            WebkitTextFillColor: 'transparent',
-          }}
-        >
-          Tower Defense
-        </h1>
-        <p style={{ margin: '8px 0 0', color: 'rgba(255,255,255,0.35)', fontSize: 12 }}>
-          Build, upgrade, and survive the wave
-        </p>
-      </div>
-
-      {/* Stats Bar */}
-      <div
-        style={{
-          display: 'flex',
-          gap: 12,
-          justifyContent: 'center',
-          flexWrap: 'wrap',
-          marginBottom: 14,
-        }}
-      >
-        {[
-          { label: 'Gold', value: ui.money, color: '#fbbf24', animate: true },
-          { label: 'Lives', value: ui.lives, color: '#f87171' },
-          { label: 'Score', value: ui.score, color: '#60a5fa' },
-          { label: 'Wave', value: ui.wave, color: '#cbd5e1' },
-        ].map((entry) => (
-          <div
-            key={entry.label}
-            style={{
-              minWidth: 100,
-              padding: '10px 14px',
-              borderRadius: 12,
-              background: 'rgba(255,255,255,0.05)',
-              border: '1px solid rgba(255,255,255,0.08)',
-              textAlign: 'center',
-            }}
-          >
-            <div
-              style={{ fontSize: 11, color: 'rgba(255,255,255,0.45)', textTransform: 'uppercase' }}
-            >
-              {entry.label}
-            </div>
-            <AnimatedNumber value={entry.value} color={entry.color} animate={entry.animate} />
-          </div>
-        ))}
-      </div>
-
-      <div
-        style={{
-          textAlign: 'center',
-          marginBottom: 12,
-          fontSize: 11,
-          letterSpacing: '0.14em',
-          textTransform: 'uppercase',
-          color: 'rgba(255,255,255,0.42)',
-        }}
-      >
-        {gameMode === 'endless'
-          ? 'Endless Mode'
-          : gameMode === 'challenge'
-            ? 'Daily Challenge'
-            : `Campaign: ${selectedWorld || 'forest'}${selectedLevel ? ` / Level ${selectedLevel}` : ''}`}
+        <dl className="td-field-stats">
+          <div><dt>Gold</dt><dd>{ui.money}</dd></div>
+          <div><dt>Lives</dt><dd>{ui.lives}</dd></div>
+          <div><dt>Wave</dt><dd>{ui.wave}{waveLimit ? ` / ${waveLimit}` : ''}</dd></div>
+          <div><dt>Score</dt><dd>{ui.score}</dd></div>
+        </dl>
       </div>
 
       {/* Daily Challenge Progress Display */}
@@ -2693,29 +2500,31 @@ export default function TowerDefenseGame() {
             </div>
           )}
 
+          <label className="td-mobile-armory">Build
+            <select value={selectedTower} onChange={(event) => setSelectedTower(event.target.value)}>
+              {allowedTowers.map((id: keyof typeof TOWER_DEFS) => (
+                <option key={id} value={id}>{TOWER_DEFS[id].label} · {TOWER_DEFS[id].cost}g</option>
+              ))}
+            </select>
+          </label>
+
           <canvas
             ref={canvasRef}
             width={CANVAS_W}
             height={CANVAS_H}
+            className="td-battlefield"
+            tabIndex={0}
+            role="application"
+            aria-label="Battlefield"
+            aria-describedby="td-board-help"
             onClick={handleCanvasClick}
             onMouseMove={handleCanvasMouseMove}
             onMouseLeave={handleMouseLeave}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={handleMouseLeave}
-            style={{
-              width: '100%',
-              maxWidth: CANVAS_W,
-              height: 'auto',
-              display: 'block',
-              borderRadius: 14,
-              border: '1px solid rgba(255,255,255,0.1)',
-              boxShadow: '0 22px 80px rgba(0,0,0,0.55)',
-              cursor: 'crosshair',
-              background: '#0f172a',
-              touchAction: 'none',
-            }}
+            onKeyDown={handleCanvasKey}
+            onFocus={() => setTileHover(keyboardTile.current.col, keyboardTile.current.row)}
+            onBlur={handleMouseLeave}
           />
+          <p id="td-board-help" className="td-board-help">Pick a tower, then select open ground. Arrow keys move. Enter builds or inspects.</p>
 
           {/* Kill Feed & Combo Overlay */}
           {ui.waveActive && (
@@ -2724,126 +2533,6 @@ export default function TowerDefenseGame() {
               combo={getComboDisplay(comboRef.current)}
               killFeed={comboRef.current.killFeed}
             />
-          )}
-
-          {!ui.gameOver && (
-            <div
-              style={{
-                marginTop: 12,
-                padding: 12,
-                borderRadius: 16,
-                background: 'rgba(20, 25, 35, 0.95)',
-                border: '1px solid rgba(255,255,255,0.08)',
-                boxShadow: '0 14px 36px rgba(0,0,0,0.28)',
-                display: 'grid',
-                gridTemplateColumns: isMobile ? '1fr' : 'repeat(5, minmax(0, 1fr))',
-                gap: 10,
-              }}
-            >
-              {!ui.waveActive ? (
-                <button
-                  onClick={startWave}
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: 10,
-                    border: 'none',
-                    cursor: 'pointer',
-                    background: 'linear-gradient(135deg, #16a34a, #22c55e)',
-                    color: '#fff',
-                    fontWeight: 700,
-                    minHeight: 48,
-                    transition: 'transform 0.1s',
-                  }}
-                  onMouseEnter={(e) => (e.currentTarget.style.transform = 'scale(1.02)')}
-                  onMouseLeave={(e) => (e.currentTarget.style.transform = 'scale(1)')}
-                >
-                  Send Wave {ui.wave + 1}
-                </button>
-              ) : (
-                <div
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: 10,
-                    textAlign: 'center',
-                    background: 'rgba(239,68,68,0.12)',
-                    border: '1px solid rgba(239,68,68,0.35)',
-                    color: '#fca5a5',
-                    fontWeight: 700,
-                    minHeight: 48,
-                    display: 'grid',
-                    placeItems: 'center',
-                  }}
-                >
-                  Wave {ui.wave} active
-                </div>
-              )}
-
-              {!ui.waveActive && (
-                <button
-                  onClick={handleSkipWave}
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: 10,
-                    border: '1px solid rgba(245,158,11,0.3)',
-                    cursor: 'pointer',
-                    background: 'rgba(245,158,11,0.12)',
-                    color: '#fde68a',
-                    fontWeight: 700,
-                    minHeight: 48,
-                  }}
-                >
-                  Skip Wave ({WAVE_SKIP_BASE_COST + ui.wave * 15}g)
-                </button>
-              )}
-
-              <button
-                onClick={togglePause}
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: 10,
-                  border: '1px solid rgba(255,255,255,0.1)',
-                  cursor: 'pointer',
-                  background: ui.paused ? 'rgba(34,197,94,0.15)' : 'rgba(255,255,255,0.05)',
-                  color: '#fff',
-                  fontWeight: 700,
-                  minHeight: 48,
-                }}
-              >
-                {ui.paused ? 'Resume' : 'Pause'}
-              </button>
-
-              <button
-                onClick={restartGame}
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: 10,
-                  border: '1px solid rgba(248,113,113,0.35)',
-                  cursor: 'pointer',
-                  background: 'rgba(248,113,113,0.12)',
-                  color: '#fecaca',
-                  fontWeight: 700,
-                  minHeight: 48,
-                }}
-              >
-                Restart
-              </button>
-
-              <button
-                onClick={() => setShowSettings(true)}
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: 10,
-                  border: '1px solid rgba(96,165,250,0.35)',
-                  cursor: 'pointer',
-                  background: 'rgba(96,165,250,0.12)',
-                  color: '#93c5fd',
-                  fontWeight: 700,
-                  minHeight: 48,
-                }}
-              >
-                Settings
-              </button>
-            </div>
           )}
 
           {/* Pause Overlay */}
@@ -2897,7 +2586,7 @@ export default function TowerDefenseGame() {
                     Resume
                   </button>
                   <button
-                    onClick={restartGame}
+                    onClick={handlePlayAgain}
                     style={{
                       padding: '12px 16px',
                       borderRadius: 10,
@@ -2961,96 +2650,20 @@ export default function TowerDefenseGame() {
 
         {/* Sidebar Controls - Enhanced Card Design */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {/* Resources Panel */}
-          <div
-            style={{
-              padding: 16,
-              borderRadius: 16,
-              background: 'rgba(20, 25, 35, 0.95)',
-              border: '1px solid rgba(255,255,255,0.08)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <div
-                  style={{
-                    width: 36,
-                    height: 36,
-                    borderRadius: 10,
-                    background: 'rgba(251, 191, 36, 0.15)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 18,
-                  }}
-                >
-                  💰
-                </div>
-                <div>
-                  <div style={{ fontSize: 22, fontWeight: 700, color: '#fbbf24' }}>{ui.money}</div>
-                  <div
-                    style={{ fontSize: 10, color: 'rgba(255,255,255,0.5)', letterSpacing: '0.1em' }}
-                  >
-                    GOLD
-                  </div>
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <div
-                  style={{
-                    width: 36,
-                    height: 36,
-                    borderRadius: 10,
-                    background: 'rgba(239, 68, 68, 0.15)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 18,
-                  }}
-                >
-                  ❤️
-                </div>
-                <div>
-                  <div style={{ fontSize: 22, fontWeight: 700, color: '#ef4444' }}>{ui.lives}</div>
-                  <div
-                    style={{ fontSize: 10, color: 'rgba(255,255,255,0.5)', letterSpacing: '0.1em' }}
-                  >
-                    LIVES
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Tower Selection */}
-          <div
-            style={{
-              padding: 14,
-              borderRadius: 16,
-              background: 'rgba(20, 25, 35, 0.95)',
-              border: '1px solid rgba(255,255,255,0.08)',
-            }}
-          >
-            <div
-              style={{
-                fontSize: 11,
-                color: 'rgba(255,255,255,0.45)',
-                letterSpacing: '0.14em',
-                textTransform: 'uppercase',
-                marginBottom: 12,
-              }}
-            >
-              Towers
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>{towerButtons}</div>
-          </div>
-
           <WavePreview
-            waveNumber={ui.wave + 1}
-            entries={nextWavePreview.slice(0, 5) as any}
-            bonusGold={START_WAVE_BONUS_BASE + (ui.wave + 1) * 12}
-            visible={!ui.gameOver}
+            waveNumber={nextWave}
+            entries={nextWavePreview}
+            bonusGold={Math.floor((START_WAVE_BONUS_BASE + nextWave * 12 + (pressure?.reward || 0)) * (1 + getMetaUpgradeBonuses().waveBonus / 100))}
+            cleanBonus={gameMode === 'campaign' ? Math.floor(getCampaignClearBonus(nextWave, true) * (1 + getMetaUpgradeBonuses().waveBonus / 100)) : 0}
+            pressure={pressure}
+            advice={getThreatAdvice(nextWavePreview)}
+            visible={!ui.gameOver && (!waveLimit || nextWave <= waveLimit)}
           />
+
+          <section className="td-armory" aria-label="Tower roster">
+            <h2>Tower roster</h2>
+            <div className="td-tower-list">{towerButtons}</div>
+          </section>
 
           <TowerTooltip
             visible={!!hoveredTowerDef}
@@ -3060,102 +2673,6 @@ export default function TowerDefenseGame() {
             allTowers={stateRef.current.towers as unknown as any}
           />
 
-          {/* Controls Help - Enhanced Card */}
-          <div
-            style={{
-              padding: 14,
-              borderRadius: 16,
-              background: 'rgba(20, 25, 35, 0.95)',
-              border: '1px solid rgba(255,255,255,0.08)',
-              fontSize: 12,
-              lineHeight: 1.8,
-              backdropFilter: 'blur(10px)',
-            }}
-          >
-            <div
-              style={{
-                fontSize: 11,
-                color: 'rgba(255,255,255,0.45)',
-                letterSpacing: '0.14em',
-                textTransform: 'uppercase',
-                marginBottom: 12,
-              }}
-            >
-              Controls
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0' }}>
-              <span
-                style={{
-                  width: 20,
-                  height: 20,
-                  borderRadius: 6,
-                  background: 'rgba(59, 130, 246, 0.2)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: 10,
-                  color: '#60a5fa',
-                }}
-              >
-                1
-              </span>
-              <span style={{ color: 'rgba(255,255,255,0.7)' }}>Choose a tower</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0' }}>
-              <span
-                style={{
-                  width: 20,
-                  height: 20,
-                  borderRadius: 6,
-                  background: 'rgba(59, 130, 246, 0.2)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: 10,
-                  color: '#60a5fa',
-                }}
-              >
-                2
-              </span>
-              <span style={{ color: 'rgba(255,255,255,0.7)' }}>Click grid to build</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0' }}>
-              <span
-                style={{
-                  width: 20,
-                  height: 20,
-                  borderRadius: 6,
-                  background: 'rgba(59, 130, 246, 0.2)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: 10,
-                  color: '#60a5fa',
-                }}
-              >
-                3
-              </span>
-              <span style={{ color: 'rgba(255,255,255,0.7)' }}>Select tower to upgrade</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0' }}>
-              <span
-                style={{
-                  width: 20,
-                  height: 20,
-                  borderRadius: 6,
-                  background: 'rgba(59, 130, 246, 0.2)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: 10,
-                  color: '#60a5fa',
-                }}
-              >
-                4
-              </span>
-              <span style={{ color: 'rgba(255,255,255,0.7)' }}>Send waves to start</span>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -3309,12 +2826,16 @@ function updateTowersLikeLoop(
 ) {
   // Detect active synergies once per frame for all towers
   const activeSynergies = detectActiveSynergies(state.towers as any[]);
+  const rangeAuras = state.towers.filter((tower) => tower.branches).flatMap((tower) => {
+    const stats = getTowerStats(tower);
+    return stats.aura === 'range' ? [{ tower, range: stats.range, bonus: stats.auraBonus }] : [];
+  });
 
   for (const tower of state.towers) {
     const def = TOWER_DEFS[(tower.type || tower.defId) as keyof typeof TOWER_DEFS];
     if (!def) continue;
 
-    const stats = def.levels[tower.level];
+    const stats = getTowerStats(tower);
 
     // Get synergy modifiers for this tower
     const synergyModifiers = getTowerSynergyModifiers(tower as any, state.towers as any[]) as any;
@@ -3359,6 +2880,13 @@ function updateTowersLikeLoop(
     // Apply commander fire rate modifier
     const commanderFireRateMult = commanderEffects.towerFireRateMultiplier || 1;
     fireRateMultiplier *= commanderFireRateMult;
+
+    for (const source of rangeAuras) {
+      if (source.tower !== tower && Math.hypot(source.tower.x - tower.x, source.tower.y - tower.y) <= source.range) {
+        effectiveRange *= 1 + source.bonus / 100;
+        break;
+      }
+    }
 
     // Skill tree range bonus (eagle_eye)
     if (skillModifiers.rangeMultiplier) {
@@ -3431,7 +2959,8 @@ function updateTowersLikeLoop(
       const dx = enemy.x - tower.x;
       const dy = enemy.y - tower.y;
       const distance = Math.hypot(dx, dy);
-      if (distance > effectiveRange) continue;
+      const detectionRange = enemy.invisible && !stats.seeInvisible ? effectiveRange * 0.55 : effectiveRange;
+      if (distance > detectionRange) continue;
 
       const progress = enemy.waypointIdx ?? enemy.wpIndex ?? 0;
       const score = progress * 1000 - distance;
@@ -3458,6 +2987,9 @@ function updateTowersLikeLoop(
       x: tower.x,
       y: tower.y,
       targetId: bestEnemy.id,
+      tx: bestEnemy.x,
+      ty: bestEnemy.y,
+      towerType: def.id,
       speed: (stats as any).bulletSpeed || (stats as any).projectileSpeed || 280,
       damage: effectiveDamage,
       splash: !!(stats as any).splash || !!(stats as any).splashRadius,
@@ -3468,9 +3000,16 @@ function updateTowersLikeLoop(
       slowDuration: (stats as any).slowDuration || 0,
       poisonDamage: effectivePoisonDamage,
       poisonDuration: effectivePoisonDuration,
-      // Skill tree: critical strike
-      isCrit: skillModifiers.critChance > 0 && Math.random() < skillModifiers.critChance,
-      critMultiplier: skillModifiers.critDamage || 2.0,
+      stunDuration: stats.stunDuration || 0,
+      aoeStun: stats.aoeStun || false,
+      armorPierce: stats.armorPierce || 0,
+      ignoreShield: stats.ignoreShield || false,
+      trueDamage: stats.trueDamage || false,
+      oneShotWeak: stats.oneShotWeak || false,
+      chainLightning: stats.chainLightning || false,
+      pierce: stats.pierce || 0,
+      isCrit: ((skillModifiers.critChance || 0) + (stats.critChance || 0) / 100) > Math.random(),
+      critMultiplier: stats.critDamage ? 1 + stats.critDamage / 100 : skillModifiers.critDamage || 2,
       // Skill tree: time warp (every 3rd shot slows)
       timeWarpSlow: checkTimeWarpShot(skillTree, tower.id),
     });
